@@ -242,7 +242,8 @@ const themeMedia=matchMedia('(prefers-color-scheme: dark)');let themePreference=
    - 世帯に参加している場合は世帯データを同期先にし、参加していなければ個人データを同期する。
    - 端末内の localStorage（fridge-ui-v1）は従来通り残し、同期はその写しを合わせるだけ。
    - ログアウト・同期失敗でも端末内データは消さない。競合は更新が新しい方を優先。
-   - 世帯への初回参加・作成直後は、クラウド側を正として取り込む（手元の初期データで上書きしない）。 */
+   - 世帯への初回参加・作成直後は、クラウド側を正として取り込む（手元の初期データで上書きしない）。
+   - 相手の変更は Supabase Realtime の通知で即時取り込む（通知は合図のみ、取り込みは syncNow）。 */
 (() => {
   'use strict';
   const SUPABASE_URL = 'https://fvfldaumhrpdgpcsmfgr.supabase.co';
@@ -392,6 +393,7 @@ const themeMedia=matchMedia('(prefers-color-scheme: dark)');let themePreference=
     if (s) {
       try { await fetch(SUPABASE_URL + '/auth/v1/logout', { method: 'POST', headers: { 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + s.access_token } }); } catch {}
     }
+    rtStop();
     localStorage.removeItem(AUTH_KEY);
     updateUI();
   }
@@ -632,6 +634,7 @@ const themeMedia=matchMedia('(prefers-color-scheme: dark)');let themePreference=
     try {
       const s = await ensureToken();
       if (!s) { updateUI(); return; }
+      rtEnsure();
       try {
         await resolveHousehold(s);
         if (getMeta().householdId) { await syncHousehold(s); }
@@ -640,6 +643,141 @@ const themeMedia=matchMedia('(prefers-color-scheme: dark)');let themePreference=
       updateUI();
     } finally { if (btn) btn.classList.remove('syncing'); }
   }
+
+  /* ---------- Realtime（相手の変更を即時受信） ----------
+     Supabase Realtime の WebSocket（Phoenix プロトコル）に直接つなぎ、
+     自分が関係する行（個人 user_fridge_data / 世帯 household_fridge_data）の
+     変更通知を受け取る。通知は合図としてだけ使い、実際の取り込みは
+     従来の syncNow()（REST・競合判定あり）に任せるので、競合の扱いは変わらない。
+     接続できない環境では従来どおり（起動時と自分の変更時の同期）で動く。 */
+  const RT_TOPIC = 'realtime:public';
+  let rtWs = null;
+  let rtJoined = false;
+  let rtJoinedKey = '';
+  let rtRefSeq = 0;
+  let rtJoinRef = null;
+  let rtHeartbeatTimer = null;
+  let rtHeartbeatPending = false;
+  let rtReconnectTimer = null;
+  let rtReconnectDelay = 2000;
+  let rtEventTimer = null;
+  let rtStopped = true;
+
+  function rtDesiredKey() {
+    const s = getSession();
+    if (!s || !s.access_token || !s.user_id) return '';
+    return s.user_id + '|' + (getMeta().householdId || '');
+  }
+  function rtBindings() {
+    const s = getSession();
+    const m = getMeta();
+    const list = [];
+    if (s && s.user_id) list.push({ event: '*', schema: 'public', table: 'user_fridge_data', filter: 'user_id=eq.' + s.user_id });
+    if (m.householdId) list.push({ event: '*', schema: 'public', table: 'household_fridge_data', filter: 'household_id=eq.' + m.householdId });
+    return list;
+  }
+  function rtSend(obj) {
+    try { if (rtWs && rtWs.readyState === 1) rtWs.send(JSON.stringify(obj)); } catch {}
+  }
+  function rtJoin() {
+    const s = getSession();
+    if (!s) return;
+    const ref = String(++rtRefSeq);
+    rtJoinRef = ref;
+    rtSend({ topic: RT_TOPIC, event: 'phx_join', payload: { config: { broadcast: { ack: false, self: false }, presence: { key: '' }, postgres_changes: rtBindings() }, access_token: s.access_token }, ref: ref, join_ref: ref });
+  }
+  function rtSendToken() {
+    const s = getSession();
+    if (!s || !rtJoined) return;
+    rtSend({ topic: RT_TOPIC, event: 'access_token', payload: { access_token: s.access_token }, ref: String(++rtRefSeq), join_ref: rtJoinRef });
+  }
+  function rtStartHeartbeat() {
+    rtStopHeartbeat();
+    rtHeartbeatPending = false;
+    rtHeartbeatTimer = setInterval(() => {
+      if (!rtWs || rtWs.readyState !== 1) return;
+      if (rtHeartbeatPending) { try { rtWs.close(); } catch {} return; }
+      rtHeartbeatPending = true;
+      rtSend({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(++rtRefSeq) });
+    }, 25000);
+  }
+  function rtStopHeartbeat() { if (rtHeartbeatTimer) { clearInterval(rtHeartbeatTimer); rtHeartbeatTimer = null; } }
+  function rtScheduleReconnect() {
+    if (rtStopped || rtReconnectTimer) return;
+    const delay = rtReconnectDelay;
+    rtReconnectDelay = Math.min(30000, rtReconnectDelay * 2);
+    rtReconnectTimer = setTimeout(() => { rtReconnectTimer = null; rtConnect(); }, delay);
+  }
+  function rtConnect() {
+    if (typeof WebSocket === 'undefined') return;
+    if (!rtDesiredKey()) return;
+    try { if (rtWs) { rtWs.onclose = null; rtWs.close(); } } catch {}
+    rtJoined = false;
+    let ws;
+    try { ws = new WebSocket(SUPABASE_URL.replace('https://', 'wss://') + '/realtime/v1/websocket?apikey=' + SUPABASE_KEY + '&vsn=1.0.0'); }
+    catch { rtScheduleReconnect(); return; }
+    rtWs = ws;
+    ws.onopen = () => { rtJoin(); rtStartHeartbeat(); };
+    ws.onmessage = (ev) => {
+      let msg = null;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (!msg) return;
+      if (msg.topic === 'phoenix' && msg.event === 'phx_reply') { rtHeartbeatPending = false; return; }
+      if (msg.topic !== RT_TOPIC) return;
+      if (msg.event === 'phx_reply') {
+        if (msg.payload && msg.payload.status === 'ok') {
+          rtJoined = true; rtJoinedKey = rtDesiredKey(); rtReconnectDelay = 2000;
+        } else {
+          /* トークン期限切れ等。同期し直して（トークン更新）から接続し直す */
+          syncNow();
+          try { ws.close(); } catch {}
+        }
+      } else if (msg.event === 'postgres_changes') {
+        rtOnRemoteChange();
+      } else if (msg.event === 'phx_error' || msg.event === 'phx_close') {
+        rtJoined = false;
+        try { ws.close(); } catch {}
+      }
+    };
+    ws.onclose = () => {
+      rtJoined = false; rtStopHeartbeat();
+      if (rtWs === ws) rtWs = null;
+      rtScheduleReconnect();
+    };
+    ws.onerror = () => { try { ws.close(); } catch {} };
+  }
+  function rtOnRemoteChange() {
+    if (rtEventTimer) clearTimeout(rtEventTimer);
+    rtEventTimer = setTimeout(() => { rtEventTimer = null; syncNow(); }, 700);
+  }
+  function rtEnsure() {
+    if (typeof WebSocket === 'undefined') return;
+    const key = rtDesiredKey();
+    if (!key) { rtStop(); return; }
+    rtStopped = false;
+    if (rtWs && (rtWs.readyState === 0 || rtWs.readyState === 1)) {
+      if (rtJoined && rtJoinedKey !== key) {
+        /* 参加先（世帯）が変わったらつなぎ直して購読を作り替える */
+        try { rtWs.close(); } catch {}
+      } else if (rtJoined) {
+        rtSendToken();
+      }
+      return;
+    }
+    rtConnect();
+  }
+  function rtStop() {
+    rtStopped = true;
+    if (rtReconnectTimer) { clearTimeout(rtReconnectTimer); rtReconnectTimer = null; }
+    if (rtEventTimer) { clearTimeout(rtEventTimer); rtEventTimer = null; }
+    rtStopHeartbeat();
+    rtJoined = false; rtJoinedKey = '';
+    try { if (rtWs) rtWs.close(); } catch {}
+    rtWs = null;
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && getSession()) { rtEnsure(); syncNow(); }
+  });
 
   /* ---------- 既存の保存処理へのフック ---------- */
   let uploadTimer = null;
