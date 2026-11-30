@@ -2,8 +2,8 @@
 // 方針: ページ本体は network-first（新しい版を優先、オフライン時のみキャッシュ）
 //       静的アセット（manifest・アイコン）は cache-first
 // アセットを大きく変えたら CACHE の版を上げること
-const CACHE = 'fridge-memo-pwa-v2';
-const CORE = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+const CACHE = 'fridge-memo-pwa-v3';
+const CORE = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './basecoat-base.css'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(CORE)).then(() => self.skipWaiting()));
